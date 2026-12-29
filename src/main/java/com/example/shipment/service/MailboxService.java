@@ -4,6 +4,7 @@ import com.example.shipment.client.MailboxClient;
 import com.example.shipment.dto.InvocationResult;
 import com.example.shipment.dto.MailboxMessage;
 import com.example.shipment.dto.ParsedEmail;
+import com.example.shipment.dto.ShipmentOutcome;
 import jakarta.mail.MessagingException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -14,7 +15,8 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Set;
-import java.util.function.Consumer;
+import java.util.Objects;
+import java.util.function.Function;
 
 @Service
 @RequiredArgsConstructor
@@ -23,8 +25,8 @@ public class MailboxService {
     private final MailboxClient mailbox;
     private final MimeMessageReader messageReader;
 
-    /** Calls the consumer synchronously for each fully parsed email while the inbox is open. */
-    public InvocationResult processEligibleMessages(Consumer<ParsedEmail> consumer) {
+    /** Processes and labels each email synchronously while the inbox is open. */
+    public InvocationResult processEligibleMessages(Function<ParsedEmail, ShipmentOutcome> processor) {
         try (var inbox = mailbox.open()) {
             var snapshot = inbox.snapshot().stream()
                 .sorted(Comparator.comparing(MailboxMessage::receivedAt,
@@ -32,34 +34,29 @@ public class MailboxService {
                     .thenComparingLong(MailboxMessage::uid))
                 .toList();
 
+            int processed = 0;
             int failed = 0;
             int review = 0;
             for (var message : snapshot) {
-                ParsedEmail email;
+                var outcome = processMessage(inbox, message, processor);
+                boolean needsReview = outcome == ShipmentOutcome.REVIEW;
                 try {
-                    if (message.receivedAt() == null) {
-                        throw new MessagingException("Gmail receipt time unavailable");
-                    }
-                    email = messageReader.read(message, inbox.read(message.uid()));
-                } catch (MessagingException | IOException | RuntimeException failure) {
-                    log.warn("Gmail message read failed for UID {} ({})\n{}", message.uid(),
-                        failure.getClass().getSimpleName(), stackTraceWithoutMessages(failure));
-                    try {
+                    if (needsReview) {
                         inbox.labelForReview(message.uid());
                         review++;
-                    } catch (MessagingException | RuntimeException labelFailure) {
-                        log.error("Gmail review label failed for UID {} ({})\n{}", message.uid(),
-                            labelFailure.getClass().getSimpleName(), stackTraceWithoutMessages(labelFailure));
-                        failed++;
+                    } else {
+                        inbox.labelProcessed(message.uid());
+                        processed++;
                     }
-                    continue;
+                    log.info("Gmail labeled UID {} ({})", message.uid(), outcome);
+                } catch (MessagingException | RuntimeException failure) {
+                    log.error("Gmail {} label failed for UID {} ({})", needsReview ? "review" : "processed",
+                        message.uid(), failure.getClass().getSimpleName());
+                    failed++;
                 }
-                log.info("Gmail body preview for UID {}: {} [PDF attachments={}, Word attachments={}]",
-                    email.uid(), preview(email.body()), email.pdfAttachments().size(), email.wordAttachments().size());
-                consumer.accept(email);
             }
             String status = failed == 0 ? "COMPLETED" : "PARTIAL_FAILURE";
-            return new InvocationResult(status, snapshot.size(), 0, review, failed);
+            return new InvocationResult(status, snapshot.size(), processed, review, failed);
         } catch (MessagingException | RuntimeException failure) {
             log.warn("Gmail mailbox access failed ({})\n{}", failure.getClass().getSimpleName(),
                 stackTraceWithoutMessages(failure));
@@ -94,17 +91,26 @@ public class MailboxService {
         }
     }
 
-    private String preview(String body) {
-        var preview = new StringBuilder();
-        body.codePoints().limit(60).forEach(codePoint -> {
-            int type = Character.getType(codePoint);
-            if (Character.isISOControl(codePoint) || type == Character.LINE_SEPARATOR
-                    || type == Character.PARAGRAPH_SEPARATOR) {
-                preview.append(' ');
-            } else {
-                preview.appendCodePoint(codePoint);
+    private ShipmentOutcome processMessage(MailboxClient.Inbox inbox, MailboxMessage message,
+            Function<ParsedEmail, ShipmentOutcome> processor) {
+        ParsedEmail email;
+        try {
+            if (message.receivedAt() == null) {
+                throw new MessagingException("Gmail receipt time unavailable");
             }
-        });
-        return preview.toString();
+            email = messageReader.read(message, inbox.read(message.uid()));
+        } catch (MessagingException | IOException | RuntimeException failure) {
+            log.warn("Gmail message read failed for UID {} ({})\n{}", message.uid(),
+                failure.getClass().getSimpleName(), stackTraceWithoutMessages(failure));
+            return ShipmentOutcome.REVIEW;
+        }
+        log.info("Gmail parsed UID {} [PDF attachments={}, Word attachments={}]",
+            email.uid(), email.pdfAttachments().size(), email.wordAttachments().size());
+        try {
+            return Objects.requireNonNull(processor.apply(email));
+        } catch (RuntimeException failure) {
+            log.warn("Gmail shipment processing failed for UID {} ({})", email.uid(), failure.getClass().getSimpleName());
+            return ShipmentOutcome.REVIEW;
+        }
     }
 }

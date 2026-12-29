@@ -4,6 +4,7 @@ import com.example.shipment.client.MailboxClient;
 import com.example.shipment.dto.InvocationResult;
 import com.example.shipment.dto.MailboxMessage;
 import com.example.shipment.dto.ParsedEmail;
+import com.example.shipment.dto.ShipmentOutcome;
 import jakarta.mail.MessagingException;
 import jakarta.mail.Session;
 import jakarta.mail.internet.MimeMessage;
@@ -46,41 +47,53 @@ class MailboxServiceTest {
         when(inbox.read(9)).thenThrow(new MessagingException("synthetic private tag"));
         doThrow(new IllegalStateException("synthetic private tag")).when(inbox).labelForReview(9);
         @SuppressWarnings("unchecked")
-        var consumer = (java.util.function.Consumer<ParsedEmail>) mock(java.util.function.Consumer.class);
+        var processor = (java.util.function.Function<ParsedEmail, ShipmentOutcome>) mock(java.util.function.Function.class);
+        when(processor.apply(any())).thenAnswer(call -> switch (Math.toIntExact(call.<ParsedEmail>getArgument(0).uid())) {
+            case 1 -> ShipmentOutcome.UNRELATED;
+            case 3 -> ShipmentOutcome.REVIEW;
+            case 4 -> throw new IllegalStateException("synthetic processor detail");
+            default -> ShipmentOutcome.PROCESSED;
+        });
+        doThrow(new MessagingException("synthetic processed label detail")).when(inbox).labelProcessed(6);
 
-        var result = new MailboxService(() -> inbox, new MimeMessageReader()).processEligibleMessages(consumer);
+        var result = new MailboxService(() -> inbox, new MimeMessageReader()).processEligibleMessages(processor);
 
-        assertThat(result).isEqualTo(new InvocationResult("PARTIAL_FAILURE", 12, 0, 2, 1));
-        var calls = inOrder(inbox, consumer);
+        assertThat(result).isEqualTo(new InvocationResult("PARTIAL_FAILURE", 12, 6, 4, 2));
+        var calls = inOrder(inbox, processor);
         calls.verify(inbox).snapshot();
         for (long uid : new long[]{12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
             calls.verify(inbox).read(uid);
             if (uid == 5 || uid == 8 || uid == 9) {
                 calls.verify(inbox).labelForReview(uid);
             } else {
-                calls.verify(consumer).accept(argThat(email -> email.uid() == uid));
+                calls.verify(processor).apply(argThat(email -> email.uid() == uid));
+                if (uid == 3 || uid == 4) {
+                    calls.verify(inbox).labelForReview(uid);
+                } else {
+                    calls.verify(inbox).labelProcessed(uid);
+                }
             }
         }
         calls.verify(inbox).close();
-        verifyNoMoreInteractions(inbox, consumer);
+        verifyNoMoreInteractions(inbox, processor);
         assertThat(output).contains("UID 5 (MessagingException)",
                 "UID 8 (DecodingException)",
-                "UID 6: Synthetic short body [PDF attachments=0, Word attachments=0]",
+                "UID 6 [PDF attachments=0, Word attachments=0]",
                 "at com.example.shipment.service.MimeMessageReader.read(",
                 "Caused by: java.io.IOException", "Suppressed: java.lang.IllegalStateException")
             .containsPattern("ERROR[^\r\n]+Gmail review label failed for UID 9 \\(IllegalStateException\\)")
             .doesNotContain("synthetic private tag", "private cause detail", "private suppressed detail",
-                "preview for UID 8:", "private-document.pdf");
+                "Synthetic short body", "private-document.pdf", "synthetic processor detail", "synthetic processed label detail");
     }
 
     @Test
-    void logsOnlySixtyCodePointsAndFlattensLineBreaksWithoutRedaction(CapturedOutput output) throws Exception {
+    void logsOnlyAttachmentCountsAndSafeMetadata(CapturedOutput output) throws Exception {
         var inbox = mock(MailboxClient.Inbox.class);
         when(inbox.snapshot()).thenReturn(List.of(new MailboxMessage(7, Instant.EPOCH)));
-        String prefix = "sample@example.test\n" + "x".repeat(39);
+        String privateBody = "sample@example.test\nPrivate shipment details";
         var mixed = new MimeMultipart();
         var body = new MimeBodyPart();
-        body.setText(prefix + "🚚" + "EXCLUDED", "UTF-8");
+        body.setText(privateBody, "UTF-8");
         mixed.addBodyPart(body);
         for (String type : List.of("application/pdf", "application/msword",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "image/png")) {
@@ -90,16 +103,18 @@ class MailboxServiceTest {
             mixed.addBodyPart(attachment);
         }
         var message = new MimeMessage(Session.getInstance(new Properties()));
+        message.setFrom("sender@example.test");
+        message.setSubject("Private subject");
         message.setContent(mixed);
         message.saveChanges();
         when(inbox.read(7)).thenReturn(message);
 
-        var result = new MailboxService(() -> inbox, new MimeMessageReader()).processEligibleMessages(email -> {});
+        var result = new MailboxService(() -> inbox, new MimeMessageReader()).processEligibleMessages(email -> ShipmentOutcome.UNRELATED);
 
-        assertThat(result).isEqualTo(new InvocationResult("COMPLETED", 1, 0, 0, 0));
-        assertThat(output).contains("UID 7: " + prefix.replace('\n', ' ')
-                + "🚚 [PDF attachments=1, Word attachments=2]")
-            .doesNotContain("EXCLUDED", "private-name", "private-content");
+        assertThat(result).isEqualTo(new InvocationResult("COMPLETED", 1, 1, 0, 0));
+        assertThat(output).contains("UID 7 [PDF attachments=1, Word attachments=2]")
+            .doesNotContain("sample@example.test", "sender@example.test", "Private subject",
+                "Private shipment details", "private-name", "private-content");
         verify(inbox, never()).labelForReview(anyLong());
     }
 
@@ -110,7 +125,7 @@ class MailboxServiceTest {
         };
 
         assertThatThrownBy(() -> new MailboxService(mailbox, new MimeMessageReader())
-                .processEligibleMessages(email -> {}))
+                .processEligibleMessages(email -> ShipmentOutcome.UNRELATED))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Gmail mailbox access failed")
             .hasNoCause();

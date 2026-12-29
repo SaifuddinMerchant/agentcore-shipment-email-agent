@@ -43,11 +43,14 @@ class GmailMailboxClientTest {
     }
 
     @Test
-    void searchesWithBothExclusionsAndAddsReviewOnlyToTheSpecifiedUid() throws Exception {
+    void searchesWithBothExclusionsAndAddsLabelsOnlyToTheSpecifiedUid() throws Exception {
         when(session.getStore("imaps")).thenReturn(store);
         when(store.getFolder("INBOX")).thenReturn(folder);
         var label = mock(Folder.class);
         when(store.getFolder("shipment-email-required-review")).thenReturn(label);
+        var processedLabel = mock(Folder.class);
+        when(store.getFolder("shipment-email-processed")).thenReturn(processedLabel);
+        when(processedLabel.exists()).thenReturn(true);
         when(label.exists()).thenReturn(false, true);
         when(label.create(Folder.HOLDS_MESSAGES)).thenReturn(true);
         var protocol = mock(IMAPProtocol.class);
@@ -77,13 +80,16 @@ class GmailMailboxClientTest {
                 new MailboxMessage(4294967295L, null));
             assertThat(inbox.read(7)).isSameAs(message);
             inbox.labelForReview(7);
+            inbox.labelProcessed(7);
             assertThatThrownBy(() -> inbox.labelForReview(4294967295L))
                 .isInstanceOf(MessagingException.class)
-                .hasMessage("Gmail review label could not be confirmed");
+                .hasMessage("Gmail label could not be confirmed");
         }
 
         assertThat(wire.toString(StandardCharsets.US_ASCII)).contains(
             "UID SEARCH X-GM-RAW \"in:inbox -label:shipment-email-processed -label:shipment-email-required-review\"",
+            "UID STORE 7 +X-GM-LABELS (shipment-email-processed)\r\n",
+            "UID SEARCH UID 7 X-GM-LABELS shipment-email-processed\r\n",
             "UID STORE 7 +X-GM-LABELS (shipment-email-required-review)\r\n",
             "UID SEARCH UID 7 X-GM-LABELS shipment-email-required-review\r\n",
             "UID STORE 4294967295 +X-GM-LABELS (shipment-email-required-review)\r\n");

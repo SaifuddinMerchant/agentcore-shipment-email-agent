@@ -14,6 +14,8 @@ public interface MailboxClient {
 
         Message read(long uid) throws MessagingException;
 
+        void labelProcessed(long uid) throws MessagingException;
+
         void labelForReview(long uid) throws MessagingException;
 
         @Override

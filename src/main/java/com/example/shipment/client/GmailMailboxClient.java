@@ -29,9 +29,10 @@ import java.util.Properties;
 @Component
 @EnableConfigurationProperties(GmailProperties.class)
 public class GmailMailboxClient implements MailboxClient {
+    private static final String PROCESSED_LABEL = "shipment-email-processed";
     private static final String REVIEW_LABEL = "shipment-email-required-review";
     private static final String SEARCH_QUERY =
-        "in:inbox -label:shipment-email-processed -label:" + REVIEW_LABEL;
+        "in:inbox -label:" + PROCESSED_LABEL + " -label:" + REVIEW_LABEL;
 
     private final GmailProperties credentials;
     private final Session session;
@@ -146,17 +147,26 @@ public class GmailMailboxClient implements MailboxClient {
         }
 
         @Override
+        public void labelProcessed(long uid) throws MessagingException {
+            addLabel(uid, PROCESSED_LABEL);
+        }
+
+        @Override
         public void labelForReview(long uid) throws MessagingException {
-            var label = store.getFolder(REVIEW_LABEL);
+            addLabel(uid, REVIEW_LABEL);
+        }
+
+        private void addLabel(long uid, String labelName) throws MessagingException {
+            var label = store.getFolder(labelName);
             if (!label.exists() && !label.create(Folder.HOLDS_MESSAGES) && !label.exists()) {
-                throw new MessagingException("Gmail review label could not be created");
+                throw new MessagingException("Gmail label could not be created");
             }
 
             var arguments = new Argument();
             arguments.writeNumber(uid);
             arguments.writeAtom("+X-GM-LABELS");
             var labels = new Argument();
-            labels.writeAtom(REVIEW_LABEL);
+            labels.writeAtom(labelName);
             arguments.writeArgument(labels);
             folder.doCommand(protocol -> {
                 protocol.simpleCommand("UID STORE", arguments);
@@ -168,9 +178,9 @@ public class GmailMailboxClient implements MailboxClient {
             confirmation.writeAtom("UID");
             confirmation.writeNumber(uid);
             confirmation.writeAtom("X-GM-LABELS");
-            confirmation.writeAtom(REVIEW_LABEL);
+            confirmation.writeAtom(labelName);
             if (Arrays.stream(search(confirmation)).noneMatch(match -> match == uid)) {
-                throw new MessagingException("Gmail review label could not be confirmed");
+                throw new MessagingException("Gmail label could not be confirmed");
             }
         }
 

@@ -14,37 +14,12 @@ Each mailbox invocation SHALL take one snapshot of Gmail INBOX message UIDs, exc
 - **THEN** the invocation includes eligible read and unread messages and the unlabeled reply, excludes messages with either terminal label, and reads the included messages oldest first with UID as the tie breaker
 - **AND** it preserves message read flags and applies any review label only to the affected message
 
-### Requirement: Log a bounded body preview
-For each successfully parsed email, the application SHALL log a single-line preview of up to the first 60 Unicode code points of the readable body, without redaction, plus separate PDF and Word attachment counts. The preview SHALL flatten line breaks and control characters. The log SHALL omit attachment names and contents.
-
-#### Scenario: Message has multiple body alternatives and an attachment
-- **WHEN** a nested multipart message offers both plain text and HTML for the body and includes an attachment
-- **THEN** the preview uses the plain text body and excludes attachment content
-
-#### Scenario: Message has only an HTML body
-- **WHEN** the body is HTML and contains links to remote resources
-- **THEN** the application applies the preview limit to the readable text produced by the MIME reader
-- **AND** the conversion fetches no remote resources
-
-#### Scenario: Body preview length
-- **WHEN** decoded bodies are shorter than and longer than 60 code points
-- **THEN** each preview includes all available code points up to 60 and preserves supplementary characters without splitting them
-
-#### Scenario: Parsed email contains mixed attachments and a long body
-- **WHEN** an email has a body longer than 60 code points and contains PDF, DOC, DOCX and ignored parts
-- **THEN** the log includes the first 60 code points without splitting supplementary characters
-- **AND** it counts PDF separately and combines DOC and DOCX in the Word count, with ignored parts excluded
-
-#### Scenario: Parsed email has a short body and no attachments
-- **WHEN** an email has fewer than 60 body code points and no supported attachments
-- **THEN** the log includes the available body preview and reports zero for both attachment counts
-
 ### Requirement: Report mailbox invocation outcomes
-The existing AgentCore invocation SHALL accept an empty JSON object and return matched, processed, review and failed counts. Matched SHALL count the snapshot. Review SHALL count successful review labels and failed SHALL count unsuccessful label attempts. Processed SHALL remain zero until the workflow can confirm shipment outcomes and apply the processed label.
+The existing AgentCore invocation SHALL accept an empty JSON object and return matched, processed, review and failed counts. Matched SHALL count the snapshot. Processed and review SHALL count successful writes of their corresponding labels. Failed SHALL count unsuccessful label attempts.
 
 #### Scenario: Empty snapshot
 - **WHEN** no messages match
-- **THEN** the invocation succeeds with all counts zero
+- **THEN** the invocation succeeds with all counts zero and makes no model call
 
 #### Scenario: Individual message read fails
 - **WHEN** one snapshotted message cannot be read and the review label succeeds
@@ -54,9 +29,14 @@ The existing AgentCore invocation SHALL accept an empty JSON object and return m
 - **WHEN** applying a review label fails for any reason
 - **THEN** the invocation logs an error with the UID and error category, counts the message under failed, reports partial failure and continues with the remaining messages
 
+#### Scenario: Processed label cannot be applied
+- **WHEN** applying the processed label fails for any reason
+- **THEN** the invocation logs an error with the UID and error category, counts the message under failed, reports partial failure and continues with the remaining messages
+
 #### Scenario: Message is parsed successfully
 - **WHEN** an eligible message is parsed successfully
-- **THEN** the invocation delivers its content internally and leaves it eligible for future shipment processing
+- **THEN** the invocation submits it for processing and counts it only after the corresponding label succeeds
+- **AND** a successfully labeled UNRELATED message counts under processed
 
 #### Scenario: Mailbox access fails
 - **WHEN** credentials are missing or the mailbox connection or search fails
@@ -86,3 +66,18 @@ When a snapshotted message cannot be read or parsed, including due to a temporar
 #### Scenario: A supported attachment cannot be decoded
 - **WHEN** reading a supported attachment fails
 - **THEN** the application adds the review label to the affected UID, omits the incomplete email from the handoff and continues to the next message
+
+### Requirement: Label messages by processing outcome
+The workflow SHALL add `shipment-email-processed` for PROCESSED and UNRELATED outcomes and `shipment-email-required-review` for REVIEW. It SHALL apply the label by UID to the individual message and preserve its existing labels and read flag.
+
+#### Scenario: Mailbox contains a mix of outcomes
+- **WHEN** three messages produce PROCESSED, UNRELATED and REVIEW respectively
+- **THEN** the first two receive `shipment-email-processed` and the third receives `shipment-email-required-review`
+- **AND** a subsequent invocation excludes all three after successful labeling
+
+### Requirement: Log attachment counts safely
+Mailbox diagnostics SHALL omit email bodies, addresses, attachment names and contents, raw model output, and shipment field values. The workflow SHALL report separate counts of supported PDF and Word attachments for parsed messages.
+
+#### Scenario: Parsed email contains mixed attachments and private text
+- **WHEN** a message contains a body, PDF, DOC, DOCX and ignored parts
+- **THEN** mailbox diagnostics include a PDF count of one and a Word count of two and omit the body, addresses and attachment details
